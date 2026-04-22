@@ -14,6 +14,8 @@
    (overwrite-gcontext :type boolean :initarg :overwrite-gcontext :initform nil 
                        :accessor font-overwrite-gcontext :documentation "Use font values for background and foreground colors.")
    (antialias :type boolean :initarg :antialias :initform t :accessor font-antialias :documentation "Antialias text string.")
+   (fallback-fonts :type list :initarg :fallback-fonts :initform nil :accessor font-fallback-fonts
+                   :documentation "Ordered list of FONT instances to consult when the main font lacks a glyph for a given character. The first font in the list that contains the glyph is used; if none do, the main font is used (which will render .notdef/tofu).")
    (string-bboxes :type cacle:cache :accessor font-string-bboxes
                   :documentation "Cache for text bboxes")
    (string-line-bboxes :type cacle:cache :accessor font-string-line-bboxes
@@ -109,7 +111,11 @@
          (equal (font-background font1) (font-background font2))
          (equal (font-foreground font1) (font-foreground font2))
          (eql (font-overwrite-gcontext font1) (font-overwrite-gcontext font2))
-         (eql (font-antialias font1) (font-antialias font2)))))
+         (eql (font-antialias font1) (font-antialias font2))
+         (let ((fb1 (font-fallback-fonts font1))
+               (fb2 (font-fallback-fonts font2)))
+           (and (= (length fb1) (length fb2))
+                (every #'font-equal fb1 fb2))))))
 
 (defmethod print-object ((instance font) stream)
   "Pretty printing font object"
@@ -151,6 +157,62 @@
            (setf ,loader (setf (gethash ,font-path *font-loader-cache*)
                                (zpb-ttf:open-font-loader ,font-path))))
          ,@body))))
+
+(defun font-for-character (font character)
+  "Return the font (from FONT's fallback chain) that contains a glyph for
+CHARACTER. The main font is tried first, then each of FONT's FALLBACK-FONTS
+in order. If none cover the character, the main font is returned (the glyph
+will render as .notdef / tofu). Callers can rely on FONT being returned when
+FALLBACK-FONTS is empty, making this a no-op for existing callers."
+  (labels ((has-glyph-p (f)
+             (with-font-loader (loader f)
+               (zpb-ttf:glyph-exists-p character loader))))
+    (if (has-glyph-p font)
+        font
+        (or (find-if #'has-glyph-p (font-fallback-fonts font))
+            font))))
+
+(defun %glyph-scales (dpi-x dpi-y font)
+  "Return two values: the units-to-pixel scale factors (x and y) for FONT
+at DPI-X / DPI-Y, computed from FONT's own units/em. Each fallback font
+has its own scale because units/em varies across fonts."
+  (values (font-units->pixels-x dpi-x font)
+          (font-units->pixels-y dpi-y font)))
+
+(defun %paths-from-string-fallback (font string dpi-x dpi-y offset-x offset-y)
+  "Like PATHS-TTF:PATHS-FROM-STRING but routes each character through
+FONT-FOR-CHARACTER so glyphs missing from FONT are pulled from its
+FALLBACK-FONTS. Kerning is only applied between adjacent characters
+served by the same font (no cross-font kerning tables exist)."
+  (let ((paths nil)
+        (current-x offset-x)
+        (baseline-y offset-y)
+        (prev-char nil)
+        (prev-font nil)
+        (prev-advance 0)
+        (prev-scale-x 1))
+    (loop for char across string
+          for effective-font = (font-for-character font char)
+          do (with-font-loader (loader effective-font)
+               (multiple-value-bind (scale-x scale-y)
+                   (%glyph-scales dpi-x dpi-y effective-font)
+                 (let ((glyph (zpb-ttf:find-glyph char loader)))
+                   (when prev-char
+                     (let ((kern (if (eq prev-font effective-font)
+                                     (zpb-ttf:kerning-offset prev-char char loader)
+                                     0)))
+                       (incf current-x (* prev-scale-x (+ prev-advance kern)))))
+                   (push (paths-ttf:paths-from-glyph
+                          glyph
+                          :offset (paths:make-point current-x baseline-y)
+                          :scale-x scale-x
+                          :scale-y (- scale-y))
+                         paths)
+                   (setf prev-char char
+                         prev-font effective-font
+                         prev-advance (zpb-ttf:advance-width glyph)
+                         prev-scale-x scale-x)))))
+    (apply #'nconc (nreverse paths))))
 
 ;;; Screen DPI
 (defun screen-default-dpi (screen)
@@ -218,7 +280,9 @@
   (+ (font-ascent drawable font) (- (font-descent drawable font))
      (font-line-gap drawable font)))
 
-(defun text-bounding-box-provider (dpi-x dpi-y font string)
+(defun %text-bounding-box-main-only (dpi-x dpi-y font string)
+  "Fast path when FONT has no fallback chain — lets zpb-ttf compute the
+string bbox in one shot, then scales to pixels."
   (with-font-loader (loader font)
     (let* ((bbox
              (zpb-ttf:string-bounding-box string loader))
@@ -243,6 +307,73 @@
                           units->pixels-x))
               (ceiling (* ymax
                           units->pixels-y))))))
+
+(defun %text-bounding-box-with-fallback (dpi-x dpi-y font string)
+  "Fallback-aware path: walk the string character-by-character, using the
+covering font for each glyph. Pixel-space min/max is accumulated across
+heterogeneous fonts. Underline/overline adornments still derive their
+metrics from the main font."
+  (let ((xmin-px 0) (ymin-px 0) (xmax-px 0) (ymax-px 0)
+        (current-x 0)
+        (have-any nil)
+        (prev-char nil)
+        (prev-font nil)
+        (prev-advance 0)
+        (prev-scale-x 1))
+    (loop for char across string
+          for effective-font = (font-for-character font char)
+          do (with-font-loader (loader effective-font)
+               (let* ((scale-x (font-units->pixels-x dpi-x effective-font))
+                      (scale-y (font-units->pixels-y dpi-y effective-font))
+                      (glyph (zpb-ttf:find-glyph char loader))
+                      (gbb (zpb-ttf:bounding-box glyph)))
+                 (when prev-char
+                   (let ((kern (if (eq prev-font effective-font)
+                                   (zpb-ttf:kerning-offset prev-char char loader)
+                                   0)))
+                     (incf current-x (* prev-scale-x (+ prev-advance kern)))))
+                 (let ((gx-min (+ current-x (* scale-x (zpb-ttf:xmin gbb))))
+                       (gy-min (* scale-y (zpb-ttf:ymin gbb)))
+                       (gx-max (+ current-x (* scale-x (zpb-ttf:xmax gbb))))
+                       (gy-max (* scale-y (zpb-ttf:ymax gbb))))
+                   (cond ((not have-any)
+                          (setf xmin-px gx-min ymin-px gy-min
+                                xmax-px gx-max ymax-px gy-max
+                                have-any t))
+                         (t
+                          (setf xmin-px (min xmin-px gx-min)
+                                ymin-px (min ymin-px gy-min)
+                                xmax-px (max xmax-px gx-max)
+                                ymax-px (max ymax-px gy-max)))))
+                 (setf prev-char char
+                       prev-font effective-font
+                       prev-advance (zpb-ttf:advance-width glyph)
+                       prev-scale-x scale-x))))
+    ;; Underline / overline are decorations derived from the main font's
+    ;; metrics. zpb-ttf expresses them in font units, so scale by the main
+    ;; font's units->pixels-y before merging with the pixel-space bbox.
+    (with-font-loader (main-loader font)
+      (let ((main-scale-y (font-units->pixels-y dpi-y font)))
+        (when (font-underline font)
+          (setf ymin-px
+                (min ymin-px
+                     (* main-scale-y
+                        (- (zpb-ttf:underline-position main-loader)
+                           (zpb-ttf:underline-thickness main-loader))))))
+        (when (font-overline font)
+          (setf ymax-px
+                (max ymax-px
+                     (* main-scale-y
+                        (+ (zpb-ttf:ascender main-loader)
+                           (zpb-ttf:underline-position main-loader)
+                           (zpb-ttf:underline-thickness main-loader))))))))
+    (vector (floor xmin-px) (floor ymin-px)
+            (ceiling xmax-px) (ceiling ymax-px))))
+
+(defun text-bounding-box-provider (dpi-x dpi-y font string)
+  (if (font-fallback-fonts font)
+      (%text-bounding-box-with-fallback dpi-x dpi-y font string)
+      (%text-bounding-box-main-only dpi-x dpi-y font string)))
 
 (defun text-bounding-box (drawable font string &key start end)
   "Returns text bounding box. @var{drawable} must be window, pixmap or screen. Text bounding box is only for contours. Bounding box for space (#x20) is zero."
@@ -272,26 +403,47 @@ in fixed-pitch fonts.")
 
 (defun text-line-bounding-box-provider (dpi-x dpi-y font string)
   (with-font-loader (loader font)
-    (let* ((units->pixels-x (font-units->pixels-x dpi-x font))
-           (xmin 0)
-           (ymin (font-descent-for-dpi dpi-y font))
+    (let* ((ymin (font-descent-for-dpi dpi-y font))
            (ymax (font-ascent-for-dpi dpi-y font))
            (string-length (length string))
-           (xmax (if (> string-length 0)
-                     (zpb-ttf:advance-width (zpb-ttf:find-glyph (elt string 0) loader))
-                     0)))
-      (if (and *allow-fixed-pitch-p* (zpb-ttf:fixed-pitch-p loader))
-          (setf xmax (* xmax string-length))
-          (do ((i 1 (1+ i)))
-              ((>= i string-length))
-            (incf xmax
-                  (+ (zpb-ttf:advance-width (zpb-ttf:find-glyph (elt string i) loader))
-                     (zpb-ttf:kerning-offset (elt string (1- i)) (elt string i) loader)))))
-      (vector (floor (* xmin units->pixels-x))
-              ymin
-              (ceiling (* xmax
-                          units->pixels-x))
-              ymax))))
+           (has-fallback (font-fallback-fonts font)))
+      (cond
+        ((zerop string-length)
+         (vector 0 ymin 0 ymax))
+        ;; No fallback chain: preserve original fast paths (fixed-pitch
+        ;; multiplication + same-loader advance accumulation, scaled once at
+        ;; the end). Unit-space xmax, scaled to pixels for the return value.
+        ((not has-fallback)
+         (let* ((units->pixels-x (font-units->pixels-x dpi-x font))
+                (xmax (zpb-ttf:advance-width (zpb-ttf:find-glyph (elt string 0) loader))))
+           (if (and *allow-fixed-pitch-p* (zpb-ttf:fixed-pitch-p loader))
+               (setf xmax (* xmax string-length))
+               (do ((i 1 (1+ i)))
+                   ((>= i string-length))
+                 (incf xmax
+                       (+ (zpb-ttf:advance-width (zpb-ttf:find-glyph (elt string i) loader))
+                          (zpb-ttf:kerning-offset (elt string (1- i)) (elt string i) loader)))))
+           (vector 0 ymin (ceiling (* xmax units->pixels-x)) ymax)))
+        ;; Fallback chain: advance widths and scales differ per character,
+        ;; so we accumulate xmax in pixel space directly. Fixed-pitch
+        ;; optimization is invalid here (different fonts = different widths),
+        ;; so it's skipped. Kerning only between same-font adjacent pairs.
+        (t
+         (let ((xmax-px 0)
+               (prev-char nil)
+               (prev-font nil))
+           (loop for char across string
+                 for effective-font = (font-for-character font char)
+                 do (with-font-loader (fb-loader effective-font)
+                      (let* ((scale-x (font-units->pixels-x dpi-x effective-font))
+                             (glyph (zpb-ttf:find-glyph char fb-loader))
+                             (advance (zpb-ttf:advance-width glyph))
+                             (kern (if (and prev-char (eq prev-font effective-font))
+                                       (zpb-ttf:kerning-offset prev-char char fb-loader)
+                                       0)))
+                        (incf xmax-px (* scale-x (+ advance kern)))
+                        (setf prev-char char prev-font effective-font))))
+           (vector 0 ymin (ceiling xmax-px) ymax)))))))
 
 (defun text-line-bounding-box (drawable font string &key start end)
   "Returns text line bounding box. @var{drawable} must be window, pixmap or screen. Text line bounding box is bigger than text bounding box. It's height is ascent + descent, width is sum of advance widths minus sum of kernings."
@@ -400,11 +552,14 @@ in fixed-pitch fonts.")
                                     :initial-element 0
                                     :element-type '(unsigned-byte 8)))
                  (state (make-state font))
-                 (paths (paths-ttf:paths-from-string font-loader string
-                                                     :offset (paths:make-point (- min-x)
-                                                                               max-y)
-                                                     :scale-x units->pixels-x
-                                                     :scale-y (- units->pixels-y))))
+                 (paths (if (font-fallback-fonts font)
+                            (%paths-from-string-fallback font string dpi-x dpi-y
+                                                         (- min-x) max-y)
+                            (paths-ttf:paths-from-string font-loader string
+                                                         :offset (paths:make-point (- min-x)
+                                                                                   max-y)
+                                                         :scale-x units->pixels-x
+                                                         :scale-y (- units->pixels-y)))))
 
             (when (font-underline font)
               (let* ((thickness (* units->pixels-y (zpb-ttf:underline-thickness font-loader)))
@@ -471,11 +626,14 @@ position before rendering), horizontal and vertical advances.
                                     :initial-element 0
                                     :element-type '(unsigned-byte 8)))
                  (state (make-state font))
-                 (paths (paths-ttf:paths-from-string font-loader string
-                                                     :offset (paths:make-point (- min-x)
-                                                                               max-y)
-                                                     :scale-x units->pixels-x
-                                                     :scale-y (- units->pixels-y))))
+                 (paths (if (font-fallback-fonts font)
+                            (%paths-from-string-fallback font string dpi-x dpi-y
+                                                         (- min-x) max-y)
+                            (paths-ttf:paths-from-string font-loader string
+                                                         :offset (paths:make-point (- min-x)
+                                                                                   max-y)
+                                                         :scale-x units->pixels-x
+                                                         :scale-y (- units->pixels-y)))))
             (when (font-underline font)
               (let* ((thickness (* units->pixels-y (zpb-ttf:underline-thickness font-loader)))
                      (underline-offset (* units->pixels-y (zpb-ttf:underline-position font-loader)))
